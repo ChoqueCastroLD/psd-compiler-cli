@@ -1,8 +1,12 @@
 //! Font discovery and lookup by PostScript name.
+//!
+//! Fonts come from files ([`FontDb::add_file`], [`FontDb::add_dir`]) or from bytes already in
+//! memory ([`FontDb::add_font_data`]), which is how a browser build without a file system feeds
+//! it. Every disk API degrades to "nothing added" where `std::fs` is unavailable.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustybuzz::ttf_parser;
 
@@ -94,11 +98,29 @@ impl Style {
 }
 
 struct Face {
-    path: PathBuf,
+    /// The file the face comes from; `None` for fonts added from memory.
+    path: Option<PathBuf>,
     index: u32,
     postscript_name: String,
     family: String,
-    data: OnceLock<Option<Vec<u8>>>,
+    /// File faces are read on first use; memory faces start filled.
+    data: OnceLock<Option<FontBytes>>,
+}
+
+/// The bytes of a font file: read from disk, or the caller's buffer (one for every face of a
+/// collection).
+enum FontBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl FontBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FontBytes::Owned(v) => v,
+            FontBytes::Shared(a) => (**a).as_ref(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -261,25 +283,34 @@ impl FontDb {
         };
         let count = names.len();
         for n in names {
-            self.push(path, n);
+            self.push(Some(path.to_path_buf()), n, OnceLock::new());
         }
         count
     }
 
-    fn push(&mut self, path: &Path, n: Names) {
+    /// Adds the faces of a font file already in memory (`.ttf`, `.otf`, or every face of a `.ttc`
+    /// / `.otc` collection), for example one the user picked in a browser. `data` is any byte
+    /// buffer (`Vec<u8>`, `Arc<[u8]>`, `&'static [u8]`, another library's shared font blob); the
+    /// faces share it and nothing is copied. Returns the number of faces added: 0 for bytes that
+    /// are not a font. Like the other `add_*` methods, faces added first win name clashes.
+    pub fn add_font_data<T: AsRef<[u8]> + Send + Sync + 'static>(&mut self, data: T) -> usize {
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
+        let names = scan_data((*data).as_ref());
+        let count = names.len();
+        for n in names {
+            self.push(None, n, OnceLock::from(Some(FontBytes::Shared(Arc::clone(&data)))));
+        }
+        count
+    }
+
+    fn push(&mut self, path: Option<PathBuf>, n: Names, data: OnceLock<Option<FontBytes>>) {
         let id = self.faces.len();
         for name in [&n.postscript, &n.full] {
             if !name.is_empty() {
                 self.by_name.entry(normalize(name)).or_insert(id);
             }
         }
-        self.faces.push(Face {
-            path: path.to_path_buf(),
-            index: n.index,
-            postscript_name: n.postscript,
-            family: n.family,
-            data: OnceLock::new(),
-        });
+        self.faces.push(Face { path, index: n.index, postscript_name: n.postscript, family: n.family, data });
     }
 
     /// Number of faces.
@@ -297,9 +328,9 @@ impl FontDb {
         self.find(name).is_some()
     }
 
-    /// File that provides `name`, if any.
+    /// File that provides `name`, if any. Fonts added with [`FontDb::add_font_data`] have no file.
     pub fn path_of(&self, name: &str) -> Option<&Path> {
-        self.find(name).map(|i| self.faces[i].path.as_path())
+        self.find(name).and_then(|i| self.faces[i].path.as_deref())
     }
 
     /// Makes `from` resolve to the face that provides `to`; returns false if `to` is unknown.
@@ -385,8 +416,11 @@ impl FontDb {
 
     pub(crate) fn face(&self, i: usize) -> Option<rustybuzz::Face<'_>> {
         let f = &self.faces[i];
-        let data = f.data.get_or_init(|| std::fs::read(&f.path).ok()).as_deref()?;
-        rustybuzz::Face::from_slice(data, f.index)
+        let data = f
+            .data
+            .get_or_init(|| f.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(FontBytes::Owned))
+            .as_ref()?;
+        rustybuzz::Face::from_slice(data.as_slice(), f.index)
     }
 
     pub(crate) fn has_glyph(&self, i: usize, c: char) -> bool {
@@ -414,10 +448,15 @@ fn has_font_extension(p: &Path) -> bool {
 
 fn scan(path: &Path) -> Vec<Names> {
     let Ok(data) = std::fs::read(path) else { return vec![] };
-    let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+    scan_data(&data)
+}
+
+/// The names of every face in a font file or collection; empty for anything else.
+fn scan_data(data: &[u8]) -> Vec<Names> {
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
     (0..count)
         .filter_map(|index| {
-            let face = ttf_parser::Face::parse(&data, index).ok()?;
+            let face = ttf_parser::Face::parse(data, index).ok()?;
             let mut n = Names { index, postscript: String::new(), family: String::new(), full: String::new() };
             for name in face.names() {
                 let Some(s) = name.to_string() else { continue };
@@ -441,6 +480,11 @@ fn scan(path: &Path) -> Vec<Names> {
 mod tests {
     use super::*;
 
+    /// Registers a face as coming from `path` without reading anything.
+    fn add(db: &mut FontDb, path: &str, n: Names) {
+        db.push(Some(PathBuf::from(path)), n, OnceLock::new());
+    }
+
     fn names(ps: &str, family: &str) -> Names {
         Names { index: 0, postscript: ps.into(), family: family.into(), full: format!("{family} Full") }
     }
@@ -453,8 +497,8 @@ mod tests {
     #[test]
     fn finds_by_postscript_full_and_family_prefix() {
         let mut db = FontDb::new();
-        db.push(Path::new("/a.ttf"), names("Anton-Regular", "Anton"));
-        db.push(Path::new("/b.ttf"), names("WildWords", "Wild Words"));
+        add(&mut db, "/a.ttf", names("Anton-Regular", "Anton"));
+        add(&mut db, "/b.ttf", names("WildWords", "Wild Words"));
         assert_eq!(db.find("anton-regular"), Some(0));
         assert_eq!(db.find("Wild Words Full"), Some(1));
         assert_eq!(db.find("Anton-Italic"), Some(0));
@@ -468,7 +512,7 @@ mod tests {
     fn picks_the_closest_style_of_the_family() {
         let mut db = FontDb::new();
         for ps in ["Lato-Regular", "Lato-Bold", "Lato-Italic", "Lato-BlackItalic", "Lato-SemiBold"] {
-            db.push(Path::new("/lato.ttf"), names(ps, "Lato"));
+            add(&mut db, "/lato.ttf", names(ps, "Lato"));
         }
         let pick = |n: &str| db.name(db.resolve(n).unwrap().face).to_owned();
         assert_eq!(pick("Lato-Bold"), "Lato-Bold");
@@ -483,10 +527,10 @@ mod tests {
     #[test]
     fn falls_back_to_a_family_of_the_same_kind() {
         let mut db = FontDb::new();
-        db.push(Path::new("/s.ttf"), names("DejaVuSans", "DejaVu Sans"));
-        db.push(Path::new("/sb.ttf"), names("DejaVuSans-Bold", "DejaVu Sans"));
-        db.push(Path::new("/r.ttf"), names("DejaVuSerif", "DejaVu Serif"));
-        db.push(Path::new("/m.ttf"), names("DejaVuSansMono", "DejaVu Sans Mono"));
+        add(&mut db, "/s.ttf", names("DejaVuSans", "DejaVu Sans"));
+        add(&mut db, "/sb.ttf", names("DejaVuSans-Bold", "DejaVu Sans"));
+        add(&mut db, "/r.ttf", names("DejaVuSerif", "DejaVu Serif"));
+        add(&mut db, "/m.ttf", names("DejaVuSansMono", "DejaVu Sans Mono"));
         let pick = |n: &str| db.name(db.resolve(n).unwrap().face).to_owned();
         assert_eq!(pick("Helvetica-Bold"), "DejaVuSans-Bold");
         assert_eq!(pick("TimesNewRomanPS-BoldMT"), "DejaVuSerif");
@@ -498,7 +542,7 @@ mod tests {
     #[test]
     fn aliases_redirect_names() {
         let mut db = FontDb::new();
-        db.push(Path::new("/a.ttf"), names("Anton-Regular", "Anton"));
+        add(&mut db, "/a.ttf", names("Anton-Regular", "Anton"));
         assert!(db.alias("CCWildWords-Regular", "Anton-Regular"));
         assert!(!db.alias("X", "Nope"));
         assert_eq!(db.resolve("CCWildWords-Regular").map(|m| (m.face, m.exact)), Some((0, true)));
@@ -507,9 +551,68 @@ mod tests {
     #[test]
     fn first_added_face_wins() {
         let mut db = FontDb::new();
-        db.push(Path::new("/project/Anton.ttf"), names("Anton-Regular", "Anton"));
-        db.push(Path::new("/usr/Anton.ttf"), names("Anton-Regular", "Anton"));
+        add(&mut db, "/project/Anton.ttf", names("Anton-Regular", "Anton"));
+        add(&mut db, "/usr/Anton.ttf", names("Anton-Regular", "Anton"));
         assert_eq!(db.path_of("Anton-Regular"), Some(Path::new("/project/Anton.ttf")));
+    }
+
+    fn system_font(paths: &[&str]) -> Option<Vec<u8>> {
+        paths.iter().find_map(|p| std::fs::read(p).ok())
+    }
+
+    #[test]
+    fn font_data_that_is_not_a_font_adds_nothing() {
+        let mut db = FontDb::new();
+        assert_eq!(db.add_font_data(Vec::new()), 0);
+        assert_eq!(db.add_font_data(&b""[..]), 0);
+        assert_eq!(db.add_font_data(b"not a font at all".to_vec()), 0);
+        assert_eq!(db.add_font_data(b"ttcf\0\x01\0\0\xff\xff\xff\xff".to_vec()), 0);
+        assert!(db.is_empty());
+        let Some(font) = system_font(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]) else { return };
+        for cut in [1, 12, 100, 1000, font.len() / 2] {
+            let mut db = FontDb::new();
+            db.add_font_data(font[..cut].to_vec());
+            for i in 0..db.len() {
+                // A face whose tables are cut short is simply unusable.
+                let _ = db.has_glyph(i, 'A');
+            }
+        }
+    }
+
+    #[test]
+    fn adds_fonts_from_memory() {
+        let Some(font) = system_font(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/Library/Fonts/Arial.ttf",
+        ]) else {
+            return;
+        };
+        let data: Arc<[u8]> = font.into();
+        let mut db = FontDb::new();
+        assert_eq!(db.add_font_data(Arc::clone(&data)), 1);
+        assert_eq!(Arc::strong_count(&data), 2, "the face shares the caller's bytes");
+        let name = db.name(0).to_owned();
+        assert!(db.contains(&name));
+        assert_eq!(db.path_of(&name), None);
+        assert!(db.face(0).is_some());
+        assert!(db.has_glyph(0, 'A'));
+        assert_eq!(db.fallback_for('A'), Some(0));
+        // Faces added first win, whatever their source.
+        add(&mut db, "/later.ttf", names(&name, "Later"));
+        assert_eq!(db.find(&name), Some(0));
+    }
+
+    #[test]
+    fn adds_every_face_of_a_collection_from_memory() {
+        let Some(font) = system_font(&["/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]) else { return };
+        let faces = ttf_parser::fonts_in_collection(&font).unwrap_or(1) as usize;
+        let data: Arc<[u8]> = font.into();
+        let mut db = FontDb::new();
+        assert_eq!(db.add_font_data(Arc::clone(&data)), faces);
+        assert!(faces > 1);
+        assert_eq!(Arc::strong_count(&data), 2, "one buffer for every face");
+        assert!((0..faces).all(|i| db.has_glyph(i, '字')));
     }
 
     #[test]

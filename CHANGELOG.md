@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - Color modes: indexed, Lab, duotone and multichannel.
+- `FontDb::add_font_data`: fonts from bytes in memory; the library builds and renders on `wasm32-unknown-unknown`.
 - Adjustment layers: levels, curves, brightness/contrast, hue/saturation, color balance, vibrance, exposure, selective color, channel mixer, gradient map, photo filter, invert, posterize, threshold and black & white.
 - Fill layers, vector masks, knockout.
 - All layer effects: inner shadow, inner glow, satin, bevel and emboss, gradient and pattern overlays, and gradient and pattern strokes.

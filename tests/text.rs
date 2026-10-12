@@ -250,3 +250,18 @@ fn vertical_japanese_preview() {
     let out = render(&doc, &db, &Default::default());
     out.image.save_png("/tmp/vertical-ja.png", 2).unwrap();
 }
+
+#[test]
+fn fonts_from_memory_render_like_fonts_from_files() {
+    let (db, font) = font_or_skip!();
+    let Some(bytes) = db.path_of(font).and_then(|p| std::fs::read(p).ok()) else { return };
+    let mut mem = psd_compiler::FontDb::new();
+    assert!(mem.add_font_data(bytes) >= 1);
+    let text = Text::new("Memory", font, 36.0, [0.0; 3], 10.0, 50.0);
+    let doc = Document::parse(&white(220, 70).layer(Layer::text("t", &text)).build()).unwrap();
+    let from_file = render(&doc, &db, &RenderOptions::default());
+    let from_mem = render(&doc, &mem, &RenderOptions::default());
+    assert!(from_mem.warnings.is_empty(), "{:?}", from_mem.warnings);
+    assert!(!ink(&from_mem.image).is_empty());
+    assert_eq!(from_file.image.data, from_mem.image.data);
+}

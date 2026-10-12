@@ -140,6 +140,8 @@ psd-compiler = { git = "https://github.com/ChoqueCastroLD/psd-compiler-cli", def
 
 `default-features = false` leaves out the CLI (`clap`, `mimalloc`); the default `cli` feature builds `psdc`.
 
+The library also builds for `wasm32-unknown-unknown` with `default-features = false`. A browser has no font folders: register font bytes with `FontDb::add_font_data`. Rendering runs on rayon's global pool, which falls back to the calling thread where threads are unavailable (wasm without atomics).
+
 ```rust
 use psd_compiler::{render, Document, FontDb, RenderOptions, DEFAULT_COMPRESSION};
 
@@ -175,7 +177,7 @@ The API surface:
 | `Document::layers` | A flat, bottom-to-top list of `Layer`s: name, bounds, blend mode, opacity, kind, and `text()`. |
 | `Document::set_text` | Replace the text of type layers by name, including `Smart object/Layer` paths. |
 | `Document::to_psd` | Write the edited document back as PSD/PSB; untouched data is copied byte for byte. |
-| `FontDb` | Font discovery: `add_dir`, `add_file`, `add_system_fonts`, `alias` and an on-disk index cache. |
+| `FontDb` | Font discovery: `add_dir`, `add_file`, `add_system_fonts`, fonts already in memory (`add_font_data`), `alias` and an on-disk index cache. |
 | `render(&doc, &fonts, &options)` | Composites the document into an `Image` (RGBA8), plus `warnings` and optional `text_masks`. |
 | `Image::encode` / `save` | PNG, JPEG, WebP, TIFF or AVIF, chosen by `Format` or the file extension. |
 | `Image::encode_png` / `save_png` | Fast parallel PNG encoder. It writes RGB when the image is opaque. |
